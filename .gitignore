@@ -1,0 +1,30 @@
+# OS & editor junk
+.DS_Store
+._*
+Thumbs.db
+*.swp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node.js
+node_modules/
+npm-debug.log*
+
+# Optional third-party XHS-Downloader (installed via ./setup.sh --with-xhs)
+scripts/xhs_downloader/
+
+# Local secrets & runtime artifacts
+*.env
+keys.env
+credentials.json
+*.mp4
+*.m4s
+*.wav
+*.srt
+*.meta.json
+*.analysis.json
+*_storyboard_*.jpg

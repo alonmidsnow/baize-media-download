@@ -1,0 +1,10 @@
+{
+  "name": "baize-media-download-douyin",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-contained Playwright helper for Douyin video capture (uses system Chrome, no bundled Chromium download)",
+  "bin": null,
+  "dependencies": {
+    "playwright": "^1.61.1"
+  }
+}
