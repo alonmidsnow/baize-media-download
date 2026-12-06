@@ -4,8 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 JS_DIR="$ROOT_DIR/scripts/douyin_js"
 XHS_DIR="$ROOT_DIR/scripts/xhs_downloader/XHS-Downloader"
+WHISPER_MODELS_DIR="${WHISPER_MODELS_DIR:-$HOME/.local/share/whisper/models}"
 
 WITH_XHS=0
+WITH_WHISPER=0
+WHISPER_MODEL_CHOICE="large"
 CHECK_ONLY=0
 
 usage() {
@@ -13,9 +16,16 @@ usage() {
 用法: ./setup.sh [选项]
 
 选项:
-  --with-xhs    同时拉取并初始化第三方小红书备用通道 JoeanAmier/XHS-Downloader（GPL-3.0）
-  --check       仅检查本机依赖与环境状态，不执行任何安装
-  -h, --help    显示本帮助信息
+  --with-xhs                 同时拉取并初始化第三方小红书备用通道 JoeanAmier/XHS-Downloader（GPL-3.0）
+  --with-whisper             同时安装 Whisper 本地转写环境（macOS 自动 brew install whisper-cpp + 下载离线模型）
+  --whisper-model <档位>     搭配 --with-whisper 指定模型：large（默认，turbo-q5_0 约 574MB）/ medium / small
+  --all                      一键安装全部可选组件（等价 --with-xhs --with-whisper）
+  --check                    仅检查本机依赖与环境状态，不执行任何安装
+  -h, --help                 显示本帮助信息
+
+环境变量（可选）:
+  HF_ENDPOINT                自定义 HuggingFace 镜像地址（国内网络可设为 https://hf-mirror.com）
+  WHISPER_MODELS_DIR         自定义 Whisper 模型存放目录（默认 ~/.local/share/whisper/models）
 
 默认行为（不带参数）:
   1. 在 scripts/douyin_js/ 安装 Playwright（复用系统 Chrome，不额外下载 Chromium）
@@ -27,6 +37,23 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --with-xhs)
       WITH_XHS=1
+      shift
+      ;;
+    --with-whisper)
+      WITH_WHISPER=1
+      shift
+      ;;
+    --whisper-model)
+      if [[ $# -lt 2 ]]; then
+        echo "错误: --whisper-model 需要参数（large / medium / small）" >&2
+        exit 1
+      fi
+      WHISPER_MODEL_CHOICE="$2"
+      shift 2
+      ;;
+    --all)
+      WITH_XHS=1
+      WITH_WHISPER=1
       shift
       ;;
     --check)
@@ -50,7 +77,7 @@ warn() { printf "  ⚠️  %s\n" "$1"; }
 miss() { printf "  ❌ %s\n" "$1"; }
 
 install_douyin_js() {
-  echo "==> [1/2] 安装抖音抓取依赖 (scripts/douyin_js)"
+  echo "==> [基础] 安装抖音抓取依赖 (scripts/douyin_js)"
   if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
     miss "未找到 Node.js / npm，请先安装 Node.js >= 18（macOS: brew install node）"
     exit 1
@@ -93,6 +120,71 @@ install_xhs_downloader() {
   fi
 }
 
+install_whisper() {
+  echo "==> [可选] 安装 Whisper 本地语音转写环境"
+
+  if command -v whisper-cli >/dev/null 2>&1; then
+    ok "whisper-cli 已安装，跳过二进制安装"
+  elif [[ "$(uname -s)" == "Darwin" ]] && command -v brew >/dev/null 2>&1; then
+    echo "  -> 正在通过 Homebrew 安装 whisper-cpp ..."
+    brew install whisper-cpp
+    ok "whisper-cpp 安装完成"
+  else
+    warn "未找到 whisper-cli，且当前环境不可用 Homebrew 自动安装"
+    echo "     请按系统方式安装 whisper.cpp（https://github.com/ggml-org/whisper.cpp），确保 whisper-cli 在 PATH 中。"
+    echo "     下面继续为你下载离线模型文件 ..."
+  fi
+
+  local model_file=""
+  case "$WHISPER_MODEL_CHOICE" in
+    large|turbo) model_file="ggml-large-v3-turbo-q5_0.bin" ;;
+    medium)      model_file="ggml-medium.bin" ;;
+    small)       model_file="ggml-small.bin" ;;
+    *)
+      miss "不支持的 --whisper-model 档位: $WHISPER_MODEL_CHOICE（可选: large / medium / small）"
+      exit 1
+      ;;
+  esac
+
+  mkdir -p "$WHISPER_MODELS_DIR"
+  local target="$WHISPER_MODELS_DIR/$model_file"
+  local part="${target}.part"
+
+  if [[ -f "$target" ]] && [[ "$(wc -c < "$target")" -gt 10485760 ]]; then
+    ok "模型已存在，跳过下载: $target"
+    return 0
+  fi
+
+  if ! command -v curl >/dev/null 2>&1; then
+    miss "未找到 curl，无法下载 Whisper 模型"
+    exit 1
+  fi
+
+  local primary_base="${HF_ENDPOINT:-https://huggingface.co}"
+  primary_base="${primary_base%/}"
+  local rel_path="ggerganov/whisper.cpp/resolve/main/${model_file}"
+
+  echo "  -> 正在下载 Whisper 模型 ${model_file} 到 ${target} ..."
+  if curl -fL --progress-bar --connect-timeout 15 --retry 3 -C - -o "$part" "${primary_base}/${rel_path}"; then
+    mv -f "$part" "$target"
+    ok "Whisper 模型下载完成: $target"
+    return 0
+  fi
+
+  # 若未显式指定自定义镜像且官方源下载失败，自动回退国内 hf-mirror 镜像
+  if [[ -z "${HF_ENDPOINT:-}" ]]; then
+    warn "官方源下载失败，自动切换镜像源 https://hf-mirror.com 重试 ..."
+    if curl -fL --progress-bar --connect-timeout 15 --retry 3 -C - -o "$part" "https://hf-mirror.com/${rel_path}"; then
+      mv -f "$part" "$target"
+      ok "Whisper 模型已通过镜像源下载完成: $target"
+      return 0
+    fi
+  fi
+
+  miss "模型下载失败（未完成的临时文件保留在 $part，重新运行可断点续传；国内网络可指定 HF_ENDPOINT=https://hf-mirror.com）"
+  exit 1
+}
+
 check_env() {
   echo ""
   echo "==> 环境自检（baize-media-download）"
@@ -115,6 +207,12 @@ check_env() {
     ok "curl: 已安装"
   else
     miss "缺少 curl"
+  fi
+
+  if command -v git >/dev/null 2>&1; then
+    ok "git: $(git --version 2>&1)"
+  else
+    warn "缺少 git（运行 ./setup.sh --with-xhs 拉取 XHS-Downloader 时需要）"
   fi
 
   echo ""
@@ -162,15 +260,15 @@ check_env() {
   if command -v whisper-cli >/dev/null 2>&1; then
     ok "whisper-cli: 已安装"
   else
-    warn "未安装 whisper-cli（如需 --transcribe / --ingest，macOS: brew install whisper-cpp）"
+    warn "未安装 whisper-cli（如需 --transcribe / --ingest，运行 ./setup.sh --with-whisper 一键配置）"
   fi
 
   MODEL_FOUND=""
   for m in \
     "${WHISPER_MODEL_PATH:-}" \
-    "$HOME/.local/share/whisper/models/ggml-large-v3-turbo-q5_0.bin" \
-    "$HOME/.local/share/whisper/models/ggml-medium.bin" \
-    "$HOME/.local/share/whisper/models/ggml-small.bin"; do
+    "$WHISPER_MODELS_DIR/ggml-large-v3-turbo-q5_0.bin" \
+    "$WHISPER_MODELS_DIR/ggml-medium.bin" \
+    "$WHISPER_MODELS_DIR/ggml-small.bin"; do
     if [[ -n "$m" && -f "$m" ]]; then
       MODEL_FOUND="$m"
       break
@@ -179,7 +277,7 @@ check_env() {
   if [[ -n "$MODEL_FOUND" ]]; then
     ok "Whisper 模型: $MODEL_FOUND"
   else
-    warn "未找到 Whisper 模型（默认目录 ~/.local/share/whisper/models/，参见 README 下载指引）"
+    warn "未找到 Whisper 模型（运行 ./setup.sh --with-whisper 自动下载到 $WHISPER_MODELS_DIR）"
   fi
 
   if python3 -c "import PIL" >/dev/null 2>&1 || /usr/bin/python3 -c "import PIL" >/dev/null 2>&1; then
@@ -218,6 +316,11 @@ install_douyin_js
 if [[ "$WITH_XHS" -eq 1 ]]; then
   install_xhs_downloader
 else
-  echo "==> [2/2] 跳过可选 XHS-Downloader（如需小红书免 Cookie 备用通道，可稍后运行 ./setup.sh --with-xhs）"
+  echo "==> [跳过] 可选 XHS-Downloader（需要小红书免 Cookie 备用通道时可运行 ./setup.sh --with-xhs）"
+fi
+if [[ "$WITH_WHISPER" -eq 1 ]]; then
+  install_whisper
+else
+  echo "==> [跳过] 可选 Whisper 本地转写模型（需要 --transcribe / --ingest 时可运行 ./setup.sh --with-whisper）"
 fi
 check_env

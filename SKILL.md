@@ -7,7 +7,7 @@ description: 统一下载抖音和小红书视频到本地，并可选一条龙�
 
 一条命令通吃抖音、小红书（**分享文案、短链、纯链接、无 `xsec_token` 裸链、纯 ID 均可**）以及本地 MP4，支持 **下载 → Whisper 自动转文字 → 3x3 画面故事板 → AI 判别价值后自动吸收进 Obsidian 知识库 / 拆解画面**。
 
-> 首次使用前，请在当前 skill 目录执行 `./setup.sh`（如需小红书免 Cookie 备用通道，运行 `./setup.sh --with-xhs`；运行 `./setup.sh --check` 可检查环境就绪状态）。
+> 首次使用前，请在当前 skill 目录执行 `./setup.sh`（如需小红书备用通道和 Whisper 本地转写，可直接运行 `./setup.sh --all`，或按需单独执行 `./setup.sh --with-xhs` / `./setup.sh --with-whisper`；运行 `./setup.sh --check` 可检查环境就绪状态）。
 
 ## 一、平台能力与通道降级表（免费优先，自动兜底）
 
@@ -89,4 +89,4 @@ scripts/
 | 小红书纯裸链走 `--no-paid-fallback` 失败 | 小红书服务端对无 `xsec_token` 链接返回 404 | 去掉 `--no-paid-fallback` 并配置 `TIKHUB_API_KEY`，或从小红书 App「分享 → 复制链接」 |
 | 小红书 `No video formats` / 无视频流 | 目标为图文笔记，不是视频 | 确认作品类型 |
 | 抖音「要求登录 / 安全验证」 | 网页端触发风控 | 配置 `TIKHUB_API_KEY` 自动兜底（`$0.001`），或用 `agent-browser` 手动过一次验证 |
-| Whisper 提示未找到模型 | 缺少 `ggml-*.bin` | 检查 `~/.local/share/whisper/models/` 或设置 `WHISPER_MODEL_PATH` |
+| Whisper 提示未找到模型 | 缺少 `whisper-cli` 或 `ggml-*.bin` | 运行 `./setup.sh --with-whisper` 一键配置，或设置 `WHISPER_MODEL_PATH` |

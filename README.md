@@ -141,29 +141,26 @@ python3 -m pip install Pillow
 ```bash
 cd baize-media-download
 
-# 基础安装：安装 scripts/douyin_js 的 Playwright 依赖并自检环境
+# 基础安装：仅安装 scripts/douyin_js 的 Playwright 依赖并自检环境（仅用下载功能选这个）
 ./setup.sh
 
-# 完整安装（推荐）：额外拉取并初始化第三方小红书免 Cookie 备用通道 XHS-Downloader（GPL-3.0）
-./setup.sh --with-xhs
+# 一键安装全部可选能力（推荐）：Playwright + 小红书免 Cookie 备用通道 + Whisper 本地转写模型
+./setup.sh --all
+
+# 也可以按需单独加装某一项：
+./setup.sh --with-xhs                              # 加装第三方小红书备用通道 XHS-Downloader（GPL-3.0）
+./setup.sh --with-whisper                          # 自动装 whisper-cpp（macOS）并下载默认 turbo 模型（~574MB）
+./setup.sh --with-whisper --whisper-model small    # 指定更轻量的 small 模型（~466MB，也可选 medium）
 
 # 随时检查本机哪些通道和后处理能力已就绪（只读不改）
 ./setup.sh --check
 ```
 
-### 4. （可选）下载 Whisper 离线模型
+> **Whisper 说明**：仓库已内置完整的自动转写流水线（`scripts/post_process.py`），仅因 `whisper-cli` 二进制与约 574 MB 模型文件过大不随 Git 仓库分发。运行 `./setup.sh --with-whisper` 即可自动完成安装与断点续传下载；如果官方 HuggingFace 连接超时，脚本会自动切换国内镜像 `https://hf-mirror.com` 重试（也可直接指定 `HF_ENDPOINT=https://hf-mirror.com ./setup.sh --with-whisper`）。
+>
+> 若想手动下载模型，直接放到 `~/.local/share/whisper/models/`，或通过 `--whisper-model /path/to/model.bin` / 环境变量 `WHISPER_MODEL_PATH` 指定任意模型路径。
 
-如果你需要 `--transcribe` 或 `--ingest` 本地转写，把模型放到 `~/.local/share/whisper/models/`（推荐速度与准确率最均衡的 `ggml-large-v3-turbo-q5_0.bin`，约 574 MB）：
-
-```bash
-mkdir -p ~/.local/share/whisper/models
-curl -L -o ~/.local/share/whisper/models/ggml-large-v3-turbo-q5_0.bin \
-  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
-```
-
-也支持 `ggml-medium.bin`、`ggml-small.bin`，或通过 `--whisper-model /path/to/model.bin` / 环境变量 `WHISPER_MODEL_PATH` 指定任意模型路径。
-
-### 5. （可选）配置 TikHub 兜底 Key
+### 4. （可选）配置 TikHub 兜底 Key
 
 只有当你需要**下载无 `xsec_token` 的小红书纯裸链 / 纯 24 位 ID**，或希望在浏览器风控时自动兜底时才需要配置：
 
@@ -361,7 +358,7 @@ baize-media-download/
 | **小红书下载走本地代理反而失败或降画质** | 代理出口 IP 容易触发小红书风控 | 本工具已自动剥离小红书请求的 `*_proxy` 环境变量强制直连，一般无需手动关代理 |
 | **抖音提示「要求安全验证 / 要求登录」** | 网页端触发滑块风控 | 配置 `TIKHUB_API_KEY` 自动兜底（~$0.001/次），或安装 `agent-browser` 手动过一次验证，或稍后重试 |
 | **抖音提示缺少 `playwright` 依赖** | 未在 `scripts/douyin_js/` 安装 npm 依赖 | 在仓库根目录运行 `./setup.sh` |
-| **Whisper 提示未找到模型或 `whisper-cli`** | 未安装 `whisper-cpp` 或缺少 `ggml-*.bin` 模型 | 按上文「快速开始」执行 `brew install whisper-cpp` 并下载模型到 `~/.local/share/whisper/models/` |
+| **Whisper 提示未找到模型或 `whisper-cli`** | 未安装 `whisper-cpp` 或缺少 `ggml-*.bin` 模型 | 直接运行 `./setup.sh --with-whisper` 一键安装并下载模型（国内网络可加 `HF_ENDPOINT=https://hf-mirror.com`） |
 | **Apple Silicon / Metal 跑 Whisper 偶发报错** | 个别系统版本或 GPU 内存紧张导致 Metal 后端异常 | 已内置自动兜底：GPU 失败会自动加 `--no-gpu` 切回 CPU 重试 |
 | **故事板图上没有顶部中文标题与时间戳** | 当前 Python 环境未安装 Pillow | `post_process.py` 已自动降级为纯 `ffmpeg tile` 拼图；运行 `python3 -m pip install Pillow` 即可开启带时间戳高清故事板 |
 | **为什么默认是 720p？** | 拆解、转写和拉片场景下 1080p/4K 极占硬盘，720p（`crf=28`）体积约省 70% | 需要保留原片画质时，命令行加上 `--quality high` |
