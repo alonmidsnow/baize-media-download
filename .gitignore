@@ -21,6 +21,7 @@ scripts/xhs_downloader/
 *.env
 keys.env
 credentials.json
+.baize-kb-index.json
 *.mp4
 *.m4s
 *.wav

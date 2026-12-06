@@ -1,6 +1,7 @@
 // 抖音单条视频抓取脚本（自包含于 scripts/douyin_js/）：
-// 使用 Playwright + 系统 Chrome 持久化 context 打开作品页，拦截 aweme/v1/web/aweme/detail
-// 获取 play_addr / download_addr，再交给 douyin-media-download.js 用 curl 下载并经 ffprobe 校验音视频轨。
+// 使用 Playwright 持久化 context 打开作品页（自动按 Chrome → Edge → Playwright Chromium 降级），
+// 拦截 aweme/v1/web/aweme/detail 获取 play_addr / download_addr，
+// 再交给 douyin-media-download.js 下载并经 ffprobe 校验音视频轨。
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -8,20 +9,56 @@ const { chromium } = require('playwright');
 const { resolveDouyinShortUrl } = require('./douyin-link-resolver');
 const { downloadDouyinMedia } = require('./douyin-media-download');
 
+// 补齐 macOS / Linux GUI Agent 常见的 PATH 缺失
+if (process.platform !== 'win32') {
+  const extra = ['/opt/homebrew/bin', '/usr/local/bin', path.join(os.homedir(), '.local/bin')];
+  const cur = (process.env.PATH || '').split(':').filter(Boolean);
+  for (const dir of extra.reverse()) {
+    if (fs.existsSync(dir) && !cur.includes(dir)) cur.unshift(dir);
+  }
+  process.env.PATH = cur.join(':');
+}
+
 const profileDir =
   process.env.DOUYIN_BROWSER_PROFILE ||
   path.join(os.homedir(), '.local/share/baize-media-download/douyin-browser-profile');
 
-async function getVideo(videoId) {
+async function launchBrowserContext() {
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-  const context = await chromium.launchPersistentContext(profileDir, {
-    channel: 'chrome', headless: true, args: ['--disable-blink-features=AutomationControlled']
-  });
+  const baseOpts = {
+    headless: true,
+    args: ['--disable-blink-features=AutomationControlled']
+  };
+  const attempts = [
+    { label: 'chrome', opts: { ...baseOpts, channel: 'chrome' } },
+    { label: 'msedge', opts: { ...baseOpts, channel: 'msedge' } },
+    { label: 'chromium', opts: { ...baseOpts } }
+  ];
+  const errors = [];
+  for (const { label, opts } of attempts) {
+    try {
+      return await chromium.launchPersistentContext(profileDir, opts);
+    } catch (err) {
+      errors.push(`${label}: ${String(err.message || err).split('\n')[0]}`);
+    }
+  }
+  throw new Error(
+    `未找到可用浏览器（已依次尝试 Chrome / Edge / Playwright Chromium），请安装 Google Chrome 或运行 ./setup.sh。详情：${errors.join(' | ')}`
+  );
+}
+
+async function getVideo(videoId) {
+  const context = await launchBrowserContext();
   try {
     const page = context.pages()[0] || await context.newPage();
     const responses = [];
     page.on('response', response => {
-      const url = new URL(response.url());
+      let url;
+      try {
+        url = new URL(response.url());
+      } catch {
+        return;
+      }
       if (!url.hostname.endsWith('.douyin.com') || url.pathname !== '/aweme/v1/web/aweme/detail/' ||
           url.searchParams.get('aweme_id') !== videoId) return;
       response.json().then(data => responses.push(data)).catch(() => {});

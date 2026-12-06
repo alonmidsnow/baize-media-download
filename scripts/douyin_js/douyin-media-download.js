@@ -7,12 +7,14 @@ const runFile = promisify(execFile);
 
 async function downloadDouyinMedia(addresses, videoPath) {
   const temporary = videoPath + '.' + process.pid + '.part';
+  const curlBin = process.env.CURL_BIN || 'curl';
+  const ffprobeBin = process.env.FFPROBE_BIN || 'ffprobe';
   let denied = false;
   for (const address of addresses?.slice(0, 3) || []) {
     try {
-      await runFile('curl', ['-fsSL', '--proto', '=https', '--proto-redir', '=https',
+      await runFile(curlBin, ['-fsSL', '--proto', '=https', '--proto-redir', '=https',
         '--connect-timeout', '8', '--max-time', '65', '-e', 'https://www.douyin.com/', '-o', temporary, address], { timeout: 70000 });
-      const probe = await runFile('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type',
+      const probe = await runFile(ffprobeBin, ['-v', 'error', '-show_entries', 'stream=codec_type',
         '-of', 'csv=p=0', temporary], { timeout: 15000 });
       const codecs = probe.stdout.trim().split(/\r?\n/);
       if (codecs.includes('video') && codecs.includes('audio')) {

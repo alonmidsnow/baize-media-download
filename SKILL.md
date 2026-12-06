@@ -1,92 +1,130 @@
 ---
 name: baize-media-download
-description: 统一下载抖音和小红书视频到本地，并可选一条龙执行 Whisper 本地语音转文字、3x3 画面拆解故事板与 Obsidian 知识库吸收落盘。用户发来抖音/小红书分享文案、短链、纯链接（含无 xsec_token 裸链、modal_id、rednote.com）、纯作品 ID、博主主页或本地 MP4，要求下载、转写、拆画面或判断有用后落知识库时使用。
+description: 统一下载抖音、小红书（及 B站/YouTube）视频到本地，自动补齐缺失软件与知识库目录，一条龙执行 Whisper 本地语音转文字、3x3 画面拆解故事板、落盘知识库、提炼知识卡并自动建立多层索引与快速检索。用户发来视频分享文案、短链、纯链接、纯 ID、本地 MP4，或要求从知识库查找已存视频知识时使用。
 ---
 
-# 统一媒体下载与拆解吸收：抖音 + 小红书
+# 统一视频下载、转写与知识库沉淀（小白开箱即用版）
 
-一条命令通吃抖音、小红书（**分享文案、短链、纯链接、无 `xsec_token` 裸链、纯 ID 均可**）以及本地 MP4，支持 **下载 → Whisper 自动转文字 → 3x3 画面故事板 → AI 判别价值后自动吸收进 Obsidian 知识库 / 拆解画面**。
+一条流水线跑通 **环境自检与自动补齐 → 多平台视频下载 → Whisper 本地转写 → 3x3 画面故事板 → 知识库自动落盘与提炼知识卡 → 多层索引维护与毫秒级检索**。
 
-> 首次使用前，请在当前 skill 目录执行 `./setup.sh`（如需小红书备用通道和 Whisper 本地转写，可直接运行 `./setup.sh --all`，或按需单独执行 `./setup.sh --with-xhs` / `./setup.sh --with-whisper`；运行 `./setup.sh --check` 可检查环境就绪状态）。
+> **路径约定**：下文中的 `<SKILL_DIR>` 指本 `SKILL.md` 所在的目录。执行脚本时一律使用 `<SKILL_DIR>/scripts/...` 的绝对路径，不要假设当前工作目录就是技能目录。
 
-## 一、平台能力与通道降级表（免费优先，自动兜底）
+---
 
-| 维度 | 抖音 | 小红书 |
-|---|---|---|
-| 支持链接形态 | 分享文案 / `v.douyin.com` 短链 / `/video/` & `/note/` 链接 / `modal_id=` / 纯 18–20 位 ID / 博主主页 | 分享文案 / `xhslink.com` 短链 / 带 `xsec_token` 链接 / `rednote.com` / **无 `xsec_token` 纯裸链** / **纯 24 位 hex ID** |
-| 下载通道（自动降级） | ① 内置 `douyin_js`（Playwright + 系统 Chrome）→ ② `agent-browser` 抓流 + ffmpeg 合轨 → ③ 可选 TikHub 兜底（`$0.001`） | ① `yt-dlp`（Chrome 登录态可用时优先带，否则自动退无 cookie `yt-dlp`）→ ② 可选 `XHS-Downloader`（免 cookie + `ExploreData.db` 元数据）→ ③ 无 token 纯裸链或风控时可选 TikHub `app_v2` 兜底（`$0.01`，加 `--no-paid-fallback` 可禁用） |
-| 默认画质 | **720p**（超过 720p 自动转码，体积约降 70%；`--quality high` 保留原片） | 最高码率档 |
-| 元数据留存 | 同目录保存 `<视频名>.meta.json`（作者/标题/描述/赞藏评转） | 同目录保存 `<视频名>.meta.json` |
+## Step 0｜环境与知识库自动预检（首次或缺失依赖时必做）
 
-## 二、常用命令（统一入口 `scripts/dl.py`）
-
-在当前 skill 目录下运行：
+小白电脑可能**既没有装软件（ffmpeg / Node / yt-dlp / Whisper / Chrome），也没有建过 Obsidian 知识库**。首次使用或遇到依赖报错时，先跑只读体检：
 
 ```bash
-# 1. 纯下载（抖音/小红书分享文案、短链、纯链接、纯 ID 混传都行）
-python3 scripts/dl.py "https://www.douyin.com/video/7667590381990628635"
-python3 scripts/dl.py "https://www.xiaohongshu.com/explore/69e75029000000002003af0a"
-
-# 2. 下载 + Whisper 自动语音转文字（输出 .txt + .srt + 语速/前5秒钩子 .analysis.json）
-python3 scripts/dl.py "<链接>" --transcribe
-
-# 3. 一键拉片备料：下载 + Whisper 转写 + 3x3 画面拆解故事板（最常用）
-python3 scripts/dl.py "<链接>" --ingest
-
-# 4. 下载 + 转写 + 故事板 + 直接落盘 Obsidian 收件箱（可指定目录与领域）
-python3 scripts/dl.py "<链接>" --ingest --to-vault --vault-domain AI
-
-# 5. 对已下载的本地 MP4 直接补跑转写 / 画面故事板 / 落知识库
-python3 scripts/dl.py "/path/to/video.mp4" --ingest --to-vault
-
-# 6. 只要 4 帧快查故事板 / 严禁任何付费兜底 / 只要原片画质
-python3 scripts/dl.py "<链接>" --ingest --grid 4x1 --no-paid-fallback --quality high
-
-# 7. 抖音博主主页批量（最多 20 条，需 agent-browser）或只列不下载
-python3 scripts/dl.py "https://www.douyin.com/user/MS4wLj..." --limit 20
-python3 scripts/dl.py "<主页链接>" --list-only
+python3 "<SKILL_DIR>/scripts/bootstrap.py" --check --json
 ```
 
-默认下载目录（可用 `--out` 或环境变量 `MEDIA_DOWNLOAD_OUT_DOUYIN` / `MEDIA_DOWNLOAD_OUT_XHS` 覆盖）：
-- 抖音 → `~/Downloads/抖音下载/`
-- 小红书 → `~/Downloads/小红书下载/`
+根据返回的 `overall_ready` 与 `missing` 自动处理：
 
-## 三、AI 自动拆解吸收协议（下载 → Whisper → 价值判别 → 知识库 / 拆画面）
+1. **软件或 Whisper 缺失**：向用户简短说明将自动补齐哪些组件，直接运行一键自建脚本：
+   ```bash
+   python3 "<SKILL_DIR>/scripts/bootstrap.py" --all
+   ```
+   - macOS（有 Homebrew）会自动安装 `ffmpeg` / `node` / `yt-dlp` / `whisper-cpp` 并下载离线模型（官方源超时自动切国内 `hf-mirror.com`）。
+   - Linux / Windows / 无 Homebrew 环境会自动在 `<SKILL_DIR>/.venv` 隔离安装 `yt-dlp`、`Pillow`、`faster-whisper`（免编译、避开系统 PEP 668 限制），无 Chrome/Edge 时自动拉取 Playwright Chromium。
+2. **知识库尚未初始化**（`knowledge_base.ready == false`）：
+   - 如果 `detected_obsidian_vaults` 探测到用户已有 Obsidian 知识库，默认复用该库且**绝不覆盖**用户原有的 `知识库总索引.md` 与 `AGENTS.md`。
+   - 如果用户没有知识库，自动在 `~/Documents/Obsidian Vault`（或用户指定的 `--vault-root`）自建标准目录与索引：`知识库总索引.md`、`01-收件箱/_索引.md`、`02-知识卡/_索引.md`、`.baize-kb-index.json`。即使没装 Obsidian 也能直接按索引使用，随时可用 Obsidian 打开。
+   - 若用户指定了自己的知识库文件夹，运行：`python3 "<SKILL_DIR>/scripts/bootstrap.py" --init-kb --vault-root "<用户目录>"`（自动记住配置）。
 
-当用户发来抖音/小红书链接并希望**“下下来转写，有用的话自动吸收进知识库，或者拆解画面”**时，按下面三步执行：
+---
 
-1. **一键拉片备料**：运行 `python3 scripts/dl.py "<用户输入>" --ingest --json`，一次拿到本地 MP4、`.meta.json`、Whisper `.txt`/`.srt`（含实测语速与前 5s / 前 15s / 结尾 12s）、以及 `_storyboard_3x3.jpg` 画面故事板。
-2. **先读转写与看故事板，做价值分流（不把低质水文塞进知识库）**：
-   - **A 类｜高价值知识 / 工具 / 方法论干货**：
-     - 先用 `python3 scripts/post_process.py "<video.mp4>" --to-vault --vault-domain "<主领域>"` 落盘到用户的 Obsidian 收件箱（默认 `~/Documents/Obsidian Vault/01-收件箱`，可通过 `--vault-dir` 或环境变量 `MEDIA_DOWNLOAD_VAULT_DIR` 指定）；
-     - 保留「原始内容（Whisper 语音转写）」原样不动，将 AI 提炼的「已确认事实 / 核心方法与可复用步骤 / 画面节奏借鉴点 / 待核验项 / 派生方向」写入笔记底部的 `## 处理备注（AI 拆解吸收区）`。
-   - **B 类｜画面 / 节奏 / 封面强对标样本**（口播不一定长，但前 5 秒、切镜、字卡、构图值得借鉴）：
-     - 实际读取并查看 `_storyboard_3x3.jpg` 图像，拆解前 5 秒视觉钩子、切镜节奏、屏显字卡布局与信息密度；
-     - 如用户同时要求入库，再执行落盘并把画面拆解结论写入处理备注区。
-   - **C 类｜信息密度低 / 情绪水文 / 标题党**：
-     - 直接给出 3 行摘要与「不入库理由」，保留本地转写即可，不污染用户的 Obsidian 知识库。
-3. **默认只读不删**：落盘知识库默认不覆盖已有笔记（除非显式 `--force`），不自动删除本地已下载视频。
+## Step 1｜一键拉片备料（下载 + Whisper 转写 + 3x3 故事板）
 
-## 四、内部模块与依赖说明
+支持 **抖音 / 小红书（含分享文案、短链、无 `xsec_token` 裸链、纯 ID）/ B站 / YouTube / 本地 MP4**：
 
-```text
-scripts/
-├── dl.py              统一入口：全形态链接识别 → 多层下载 → 720p 压缩 → 串联后处理
-├── post_process.py    后处理引擎：Whisper 本地转写 + 3x3/4x1 故事板 + Obsidian 落盘
-├── douyin_fetch.py    抖音抓流（内置 douyin_js 优先，agent-browser 兜底，含 modal_id/多跳短链）
-├── douyin_js/         抖音 Playwright 脚本 + 独立 package.json（复用系统 Chrome）
-└── xhs_downloader/    可选：运行 ./setup.sh --with-xhs 拉取的第三方 XHS-Downloader（不进 git）
+```bash
+python3 "<SKILL_DIR>/scripts/dl.py" "<用户输入>" --ingest --json
 ```
 
-- **Whisper 模型**：默认调用 `whisper-cli` + `~/.local/share/whisper/models/ggml-large-v3-turbo-q5_0.bin`（找不到时按 `medium` → `small` 回退；也可用 `--whisper-model` 或 `WHISPER_MODEL_PATH` 指定；GPU/Metal 报错自动加 `--no-gpu` CPU 兜底）。
-- **小红书纯裸链兜底**：小红书服务端对无 `xsec_token` 裸链会直接 404；当免费层受限时，`dl.py` 可从 `TIKHUB_API_KEY`（环境变量或 `~/.config/baize-media-download/keys.env`）走单次 `app_v2/get_video_note_detail`（`$0.01`）取视频直链与完整元数据；加 `--no-paid-fallback` 可彻底禁用付费请求。
-- **故事板渲染**：自动探测带 Pillow 的本机 Python 绘制带中文标题与时间戳的九宫格；无 Pillow 时自动降级纯 `ffmpeg tile` 拼图。
+常用变体：
+- 纯免费（严禁任何 TikHub 付费兜底）：加 `--no-paid-fallback`
+- 保留原片画质：加 `--quality high`
+- 4 帧快查故事板：加 `--grid 4x1`
+- 一步直入收件箱并自动刷索引：加 `--to-vault --vault-domain "<领域>" --tags "<标签1,标签2>"`
+- 抖音博主主页批量（需 `agent-browser`）：`python3 "<SKILL_DIR>/scripts/dl.py" "<主页链接>" --limit 20`
 
-## 五、常见问题
+---
 
-| 现象 | 原因 | 处理 |
-|---|---|---|
-| 小红书纯裸链走 `--no-paid-fallback` 失败 | 小红书服务端对无 `xsec_token` 链接返回 404 | 去掉 `--no-paid-fallback` 并配置 `TIKHUB_API_KEY`，或从小红书 App「分享 → 复制链接」 |
-| 小红书 `No video formats` / 无视频流 | 目标为图文笔记，不是视频 | 确认作品类型 |
-| 抖音「要求登录 / 安全验证」 | 网页端触发风控 | 配置 `TIKHUB_API_KEY` 自动兜底（`$0.001`），或用 `agent-browser` 手动过一次验证 |
-| Whisper 提示未找到模型 | 缺少 `whisper-cli` 或 `ggml-*.bin` | 运行 `./setup.sh --with-whisper` 一键配置，或设置 `WHISPER_MODEL_PATH` |
+## Step 2｜AI 价值分流 → 落库 + 提炼知识卡 + 自动建索引
+
+拿到 `.txt` 逐字稿、`.analysis.json` 与 `_storyboard_3x3.jpg` 后，先读转写再看故事板，**绝不把低质水文直接塞进知识库**：
+
+### A 类｜高价值知识 / 工具 / 方法论干货（完整入库闭环）
+
+1. **原始转写落盘收件箱（自动建库 + 自动更新收件箱与总索引）**：
+   ```bash
+   python3 "<SKILL_DIR>/scripts/post_process.py" "<video.mp4>" \
+     --to-vault --vault-domain "<主领域>" --tags "<标签1,标签2>" --summary "<一句话核心结论>"
+   ```
+2. **写入 AI 拆解备注（永不覆盖原始转写正文）**：
+   ```bash
+   python3 "<SKILL_DIR>/scripts/kb.py" update-note "<生成的收件箱笔记路径>" \
+     --domain "<主领域>" --tags "<标签1,标签2>" --summary "<一句话核心结论>" \
+     --ingest-status "已处理" --notes "<结构化要点：已确认事实/核心步骤/画面借鉴/待核验>"
+   ```
+3. **提炼结构化「知识卡」（让知识可复用、好查找；如用户只要存原文可跳过）**：
+   ```bash
+   python3 "<SKILL_DIR>/scripts/kb.py" card \
+     --title "<可复用知识卡标题>" \
+     --domain "<主领域>" \
+     --summary "<一句话核心结论>" \
+     --trigger "<什么时候会用到这张卡>" \
+     --tags "<标签1,标签2>" \
+     --source "<抖音/小红书/B站/YouTube>" \
+     --author "<原作者>" \
+     --source-url "<原帖链接>" \
+     --source-note "<收件箱笔记路径>" \
+     --body "<核心方法、分步动作、适用边界与避坑>"
+   ```
+   > 每次落盘或生成知识卡都会**自动刷新** `01-收件箱/_索引.md`、`02-知识卡/_索引.md`、`知识库总索引.md` 与 `.baize-kb-index.json`。
+
+### B 类｜强画面 / 节奏 / 封面参考样本
+- 实际查看 `_storyboard_3x3.jpg`，拆解前 5 秒视觉钩子、切镜节奏、屏显字卡布局；如用户要求归档，同样落盘收件箱并把拆解写入处理备注。
+
+### C 类｜信息密度低 / 情绪水文 / 标题党
+- 直接给出 3 行摘要与「不入库理由」，保留本地转写文件即可，不污染知识库。
+
+---
+
+## Step 3｜快速检索与调用知识（随时秒找）
+
+当用户问「我之前存过关于 XX 的视频/干货吗？」「知识库里有哪些内容？」「帮我查一下 XX 方法」时，直接用内置检索引擎（自动检测变更并刷新索引）：
+
+```bash
+# 按关键词检索（支持多词、中文模糊召回、标题/标签/摘要/正文加权排序）
+python3 "<SKILL_DIR>/scripts/kb.py" search "<关键词>" --json
+
+# 按领域或类型精准筛选
+python3 "<SKILL_DIR>/scripts/kb.py" search "<关键词>" --domain "AI" --type "知识卡" --json
+
+# 查看知识库总览与最近收录
+python3 "<SKILL_DIR>/scripts/kb.py" stats --json
+python3 "<SKILL_DIR>/scripts/kb.py" list --limit 15 --json
+```
+
+回答时优先引用命中的「知识卡」，同时给出对应本地文件路径、核心结论与原视频链接，方便用户一键打开。
+
+---
+
+## 通道降级、安全边界与常见问题
+
+| 维度 | 说明 |
+|---|---|
+| 抖音通道降级 | ① 内置 `douyin_js`（Playwright 自动按 Chrome → Edge → Chromium 降级）→ ② `agent-browser` 抓流 + ffmpeg → ③ 可选 TikHub（`$0.001`） |
+| 小红书通道降级 | ① `yt-dlp`（带 token 优先无 Cookie 避免弹窗，失败再试 Chrome Cookie）→ ② 可选 `XHS-Downloader` → ③ 无 token 纯裸链可选 TikHub（`$0.01`） |
+| B站 / YouTube | 通过 `yt-dlp` 直接下载并接入同一套 Whisper 转写 + 故事板 + 知识库索引流水线 |
+| Whisper 双引擎 | 优先 `whisper-cli`（`whisper.cpp`，Metal 异常自动切 CPU），无 `whisper-cli` 时自动无缝切至 `.venv` 内的 `faster-whisper` 或 `openai-whisper` |
+| 安全底线 | 默认不覆盖已有笔记（除非 `--force`）；绝不覆盖用户既有的自定义 `知识库总索引.md` / `AGENTS.md`；不自动删除本地视频；绝不泄露 `TIKHUB_API_KEY` |
+
+| 常见现象 | 处理方式 |
+|---|---|
+| 首次运行缺软件 / 缺目录 / 缺 Whisper | 运行 `python3 "<SKILL_DIR>/scripts/bootstrap.py" --all`（或 `./setup.sh --all`）一键补齐 |
+| 小红书纯裸链（无 `xsec_token`）失败 | 从 App「分享 → 复制链接」（免费带 token），或配置 `TIKHUB_API_KEY` 走兜底 |
+| 小红书提示 `No video formats` | 该帖为图文笔记，非视频 |
+| 抖音提示「要求登录 / 安全验证」 | 配置 `TIKHUB_API_KEY` 自动兜底，或用 `agent-browser` 手动过一次验证 |

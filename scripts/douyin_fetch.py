@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+from __future__ import annotations
 """
 抖音视频下载器（单条 / 博主主页批量）
 
@@ -28,15 +29,22 @@ import sys
 import tempfile
 import time
 
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+import env_utils  # noqa: E402
+
+env_utils.enrich_path()
+
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
              "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
-DEFAULT_OUT = os.path.expanduser("~/Downloads/抖音下载")
-AB = shutil.which("agent-browser")
+DEFAULT_OUT = os.path.expanduser(os.environ.get("MEDIA_DOWNLOAD_OUT_DOUYIN") or "~/Downloads/抖音下载")
+AB = env_utils.find_bin("agent-browser")
 # 抖音抓取的 JS 与 npm 依赖一律放在本 skill 目录内，不引用任何外部项目路径。
-# 换机器 / 打包给别人时，只需 `cd douyin_js && npm install` 一次。
-JS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "douyin_js")
+# 换机器 / 打包给别人时，只需 `./setup.sh` 或 `python3 scripts/bootstrap.py` 一次。
+JS_DIR = os.path.join(SCRIPTS_DIR, "douyin_js")
 BROWSER_USED = False
 
 
@@ -61,11 +69,12 @@ def ab(*args, timeout=180):
 
 
 def curl(url, out=None, timeout=300, head=False):
-    cmd = ["curl", "-sL", "--max-time", str(timeout),
+    curl_bin = env_utils.find_bin("curl") or "curl"
+    cmd = [curl_bin, "-sL", "--max-time", str(timeout),
            "-H", "Referer: https://www.douyin.com/",
            "-A", UA]
     if head:
-        cmd += ["-o", "/dev/null", "-w", "%{http_code} %{size_download} %{content_type}"]
+        cmd += ["-o", os.devnull, "-w", "%{http_code} %{size_download} %{content_type}"]
     if out:
         cmd += ["-o", out]
     cmd.append(url)
@@ -104,10 +113,11 @@ def resolve(url):
     if m:
         return "user", m.group(1)
     # 短链：支持多跳跳转（-L），拿最终 URL
-    loc = run(["curl", "-sIL", "-o", "/dev/null", "-w", "%{url_effective}",
+    curl_bin = env_utils.find_bin("curl") or "curl"
+    loc = run([curl_bin, "-sIL", "-o", os.devnull, "-w", "%{url_effective}",
                "--max-time", "20", "-A", MOBILE_UA, url]).strip()
     if not loc or loc == url:
-        loc = run(["curl", "-s", "-o", "/dev/null", "-w", "%{redirect_url}",
+        loc = run([curl_bin, "-s", "-o", os.devnull, "-w", "%{redirect_url}",
                    "--max-time", "20", "-A", MOBILE_UA, url]).strip()
     m = re.search(r"[?&]modal_id=(\d{18,20})", loc or "")
     if m:
@@ -214,19 +224,26 @@ def write_sidecar_meta(video_path, meta):
 
 
 def download_via_js(video_id, out_dir):
-    """用本 skill 自带的 douyin_js（playwright + 系统 Chrome）取作品页 aweme_detail，直接下 MP4。"""
-    node = shutil.which("node")
+    """用本 skill 自带的 douyin_js（playwright + 自动浏览器降级）取作品页 aweme_detail，直接下 MP4。"""
+    node = env_utils.find_bin("node")
     script = os.path.join(JS_DIR, "download-douyin-video.js")
     if not node:
-        return None, None, "未找到 Node.js"
+        return None, None, "未找到 Node.js（运行 ./setup.sh --all 或安装 Node.js >= 18）"
     if not os.path.isfile(script):
         return None, None, f"缺少内置脚本 {script}"
     if not os.path.isdir(os.path.join(JS_DIR, "node_modules", "playwright")):
-        return None, None, f'缺少 playwright 依赖，请执行：cd "{JS_DIR}" && npm install'
+        return None, None, "缺少 playwright 依赖，请运行 ./setup.sh --all 或 python3 scripts/bootstrap.py --all"
     try:
+        sub_env = env_utils.enrich_path(dict(os.environ))
+        ffprobe_bin = env_utils.find_bin("ffprobe")
+        curl_bin = env_utils.find_bin("curl")
+        if ffprobe_bin:
+            sub_env["FFPROBE_BIN"] = ffprobe_bin
+        if curl_bin:
+            sub_env["CURL_BIN"] = curl_bin
         result = subprocess.run(
             [node, script, video_id, os.path.abspath(out_dir)],
-            cwd=JS_DIR, capture_output=True, text=True, timeout=260,
+            cwd=JS_DIR, env=sub_env, capture_output=True, text=True, timeout=260,
         )
         if result.returncode:
             return None, None, (result.stderr.strip().splitlines() or ["内置 JS 下载失败"])[0]
@@ -305,7 +322,8 @@ def download_one(video_id, out_dir, force=False, quality="low"):
     has_audio = os.path.exists(tmp_a) and os.path.getsize(tmp_a) > 5000
 
     if has_audio:
-        r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
+        ffmpeg_bin = env_utils.find_bin("ffmpeg") or "ffmpeg"
+        r = subprocess.run([ffmpeg_bin, "-y", "-loglevel", "error",
                             "-i", tmp_v, "-i", tmp_a, "-c", "copy", target],
                            capture_output=True, text=True)
         if r.returncode != 0:
@@ -333,7 +351,8 @@ def download_one(video_id, out_dir, force=False, quality="low"):
 
 
 def probe_duration(path):
-    out = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+    ffprobe_bin = env_utils.find_bin("ffprobe") or "ffprobe"
+    out = run([ffprobe_bin, "-v", "error", "-show_entries", "format=duration",
                "-of", "default=noprint_wrappers=1:nokey=1", path], timeout=60).strip()
     try:
         s = int(float(out))
@@ -419,8 +438,8 @@ def main():
                     help="画质档位：low 取最小体积（默认，拆解/析文案够用）；high 取最大体积")
     args = ap.parse_args()
 
-    if not shutil.which("ffmpeg"):
-        raise SystemExit("❌ 缺少 ffmpeg")
+    if not env_utils.find_bin("ffmpeg"):
+        raise SystemExit("❌ 缺少 ffmpeg（请运行 ./setup.sh --all 或 python3 scripts/bootstrap.py --all 一键安装）")
 
     os.makedirs(args.out, exist_ok=True)
     jobs = []

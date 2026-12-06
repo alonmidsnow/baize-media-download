@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+from __future__ import annotations
 """
 统一媒体下载与拆解吸收入口：抖音 + 小红书（分享文案 / 短链 / 纯链接 / 纯ID / 本地MP4 全兼容）。
 
@@ -42,15 +43,21 @@ SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS_DIR = os.path.join(SKILL_ROOT, "scripts")
 DY_SCRIPT = os.path.join(SCRIPTS_DIR, "douyin_fetch.py")
 XHS_DL_REPO = os.path.join(SCRIPTS_DIR, "xhs_downloader", "XHS-Downloader")
-XHS_DL_PY = os.path.join(XHS_DL_REPO, ".venv", "bin", "python")
 
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
+import env_utils  # noqa: E402
 import post_process as pp  # noqa: E402
+
+env_utils.enrich_path()
+_xhs_py = env_utils.get_venv_python(Path(XHS_DL_REPO) / ".venv")
+XHS_DL_PY = str(_xhs_py) if _xhs_py else os.path.join(XHS_DL_REPO, ".venv", "bin", "python")
 
 DEFAULT_OUT = {
     "douyin": os.path.expanduser(os.environ.get("MEDIA_DOWNLOAD_OUT_DOUYIN") or os.path.join(HOME, "Downloads", "抖音下载")),
     "xiaohongshu": os.path.expanduser(os.environ.get("MEDIA_DOWNLOAD_OUT_XHS") or os.path.join(HOME, "Downloads", "小红书下载")),
+    "bilibili": os.path.expanduser(os.environ.get("MEDIA_DOWNLOAD_OUT_BILIBILI") or os.path.join(HOME, "Downloads", "视频下载")),
+    "youtube": os.path.expanduser(os.environ.get("MEDIA_DOWNLOAD_OUT_YOUTUBE") or os.path.join(HOME, "Downloads", "视频下载")),
 }
 
 BROWSER_UA = (
@@ -91,21 +98,7 @@ def write_sidecar_meta(video_path: str, meta: dict):
 
 def load_tikhub_key() -> str:
     """从标准环境变量或用户配置路径读取 TikHub Key（绝不打印或写入元数据文件）。"""
-    for env_name in ("TIKHUB_API_KEY", "TIKHUB_API_TOKEN"):
-        val = (os.environ.get(env_name) or "").strip()
-        if val:
-            return val
-    for keys_env in (
-        Path.home() / ".config" / "baize-media-download" / "keys.env",
-        Path.home() / ".config" / "media-download" / "keys.env",
-        Path.home() / ".config" / "creator" / "keys.env",
-    ):
-        if keys_env.is_file():
-            for line in keys_env.read_text(encoding="utf-8", errors="ignore").splitlines():
-                m = re.match(r"^\s*(?:export\s+)?TIKHUB_API_KEY\s*=\s*(.+?)\s*$", line)
-                if m:
-                    return m.group(1).strip().strip('"').strip("'")
-    return ""
+    return env_utils.load_tikhub_key()
 
 
 def tikhub_get(path: str, params: dict, api_key: str, timeout: int = 35) -> dict:
@@ -126,9 +119,12 @@ def tikhub_get(path: str, params: dict, api_key: str, timeout: int = 35) -> dict
 def validate_mp4(path: str) -> bool:
     if not os.path.isfile(path) or os.path.getsize(path) < 4096:
         return False
+    ffprobe = env_utils.find_bin("ffprobe")
+    if not ffprobe:
+        return os.path.getsize(path) > 32768
     try:
         r = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
+            [ffprobe, "-v", "error", "-show_entries", "stream=codec_type",
              "-show_entries", "format=duration", "-of", "json", path],
             capture_output=True, text=True, timeout=25,
         )
@@ -190,6 +186,10 @@ def detect_platform(target):
         return "douyin"
     if any(d in t for d in ("xiaohongshu.com", "xhslink.com", "xhslink.cn", "rednote.com")):
         return "xiaohongshu"
+    if any(d in t for d in ("bilibili.com", "b23.tv")):
+        return "bilibili"
+    if any(d in t for d in ("youtube.com", "youtu.be")):
+        return "youtube"
     if DY_ID_RE.fullmatch(t):
         return "douyin"
     if XHS_ID_RE.fullmatch(t):
@@ -205,15 +205,26 @@ def expand_xhs_short(url: str) -> str:
         return f"https://www.xiaohongshu.com/explore/{url.lower()}"
     if not any(d in url.lower() for d in ("xhslink.com", "xhslink.cn")):
         return url
+    curl_bin = env_utils.find_bin("curl")
+    if curl_bin:
+        try:
+            r = subprocess.run(
+                [curl_bin, "-sIL", "--noproxy", "*", "--max-time", "20",
+                 "-A", MOBILE_UA, "-o", os.devnull, "-w", "%{url_effective}", url],
+                capture_output=True, text=True, env=strip_proxy_env(), timeout=35,
+            )
+            real = (r.stdout or "").strip()
+            if real and real != url:
+                return real
+        except Exception:
+            pass
     try:
-        r = subprocess.run(
-            ["curl", "-sIL", "--noproxy", "*", "--max-time", "20",
-             "-A", MOBILE_UA, "-o", "/dev/null", "-w", "%{url_effective}", url],
-            capture_output=True, text=True, env=strip_proxy_env(), timeout=35,
-        )
-        real = (r.stdout or "").strip()
-        if real and real != url:
-            return real
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(url, headers={"User-Agent": MOBILE_UA})
+        with opener.open(req, timeout=20) as resp:
+            real = resp.geturl()
+            if real and real != url:
+                return real
     except Exception:
         pass
     return url
@@ -236,17 +247,7 @@ def parse_xhs_url(url: str):
 
 
 def find_ytdlp():
-    p = shutil.which("yt-dlp")
-    if p:
-        return p
-    for cand in (
-        os.path.join(HOME, ".local", "bin", "yt-dlp"),
-        "/opt/homebrew/bin/yt-dlp",
-        "/usr/local/bin/yt-dlp",
-    ):
-        if os.path.isfile(cand):
-            return cand
-    return None
+    return env_utils.find_bin("yt-dlp")
 
 
 def chrome_cookies_spec():
@@ -583,16 +584,18 @@ def download_xhs(urls, out_dir, force=False, cookies_from="chrome", allow_paid_f
         reasons = []
         item = None
 
-        # 通道 1：yt-dlp（Chrome cookies 可用则先试带 cookie，失败立刻退无 cookie yt-dlp）
-        if ytdlp and (has_token or chrome_spec):
-            if chrome_spec:
-                item, err = xhs_ytdlp_try(ytdlp, real, note_id, out_dir, force, chrome_spec=chrome_spec)
-                if err:
-                    reasons.append(f"yt-dlp({chrome_spec}): {err}")
-            if not item and has_token:
+        # 通道 1：yt-dlp（带有效 token 或未展开短链时先走无 Cookie，避免 macOS 弹钥匙串密码框；失败再尝试 Chrome Cookie）
+        if ytdlp:
+            if has_token or any(d in real.lower() for d in ("xhslink.com", "xhslink.cn")):
                 item, err = xhs_ytdlp_try(ytdlp, real, note_id, out_dir, force, chrome_spec=None)
                 if err:
                     reasons.append(f"yt-dlp(nocookie): {err}")
+            if not item and chrome_spec:
+                item, err = xhs_ytdlp_try(ytdlp, real, note_id, out_dir, force, chrome_spec=chrome_spec)
+                if err:
+                    reasons.append(f"yt-dlp({chrome_spec}): {err}")
+        else:
+            reasons.append("未安装 yt-dlp（运行 ./setup.sh --all 或 python3 scripts/bootstrap.py --all 一键安装）")
 
         # 通道 2：内置 XHS-Downloader（免费、免 Chrome cookie、带 ExploreData.db 元数据）
         if not item and has_token:
@@ -624,12 +627,97 @@ def download_xhs(urls, out_dir, force=False, cookies_from="chrome", allow_paid_f
     return ok, failed
 
 
+# ---------------- B站 / YouTube（通用 yt-dlp 通道） ----------------
+
+def download_ytdlp_generic(urls, platform_name: str, out_dir: str, force: bool = False, quality: str = "low"):
+    ytdlp = find_ytdlp()
+    os.makedirs(out_dir, exist_ok=True)
+    ok, failed = [], []
+    if not ytdlp:
+        for u in urls:
+            failed.append({
+                "input": u,
+                "reason": "未安装 yt-dlp",
+                "fix": "运行 ./setup.sh --all 或 python3 scripts/bootstrap.py --all 一键安装依赖",
+            })
+        return ok, failed
+
+    for u in urls:
+        print(f"↓ {platform_name} {u[:60]}", file=sys.stderr)
+        r_meta = subprocess.run(
+            [ytdlp, "--no-warnings", "--no-playlist", "-J", u],
+            capture_output=True, text=True, timeout=90,
+        )
+        if r_meta.returncode != 0 or not (r_meta.stdout or "").strip():
+            tail = (r_meta.stderr or r_meta.stdout).strip().splitlines()
+            failed.append({
+                "input": u,
+                "reason": (tail[-1][:200] if tail else "yt-dlp 获取视频信息失败"),
+                "fix": "请确认链接可公开访问，或升级 yt-dlp（yt-dlp -U）",
+            })
+            continue
+        try:
+            meta = json.loads(r_meta.stdout)
+        except ValueError:
+            failed.append({"input": u, "reason": "yt-dlp 元数据解析失败"})
+            continue
+
+        vid = str(meta.get("id") or "").strip()
+        author = (meta.get("uploader") or meta.get("channel") or "").strip()
+        raw_title = (meta.get("title") or "").strip()
+        raw_desc = (meta.get("description") or "").strip()
+        title_clean = clean_title(raw_title, limit=40)
+        author_clean = clean_title(author, limit=18)
+        parts = [p for p in (author_clean, title_clean, vid) if p]
+        fname = ("-".join(parts) if parts else "video") + ".mp4"
+        target = os.path.join(out_dir, fname)
+
+        if os.path.exists(target) and not force and validate_mp4(target):
+            print(f"⏭  已存在，跳过：{os.path.basename(target)}", file=sys.stderr)
+            side = pp.load_sidecar_meta(Path(target))
+            ok.append({**side, "platform": platform_name, "id": vid, "path": target, "skipped": True})
+            continue
+
+        fmt_sel = "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best" if quality == "low" else "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+        cmd = [ytdlp, "--no-warnings", "--no-playlist", "--no-part", "--merge-output-format", "mp4", "-f", fmt_sel]
+        if force:
+            cmd += ["--force-overwrites"]
+        cmd += ["-o", target, u]
+        r_dl = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        if r_dl.returncode == 0 and validate_mp4(target):
+            item_meta = {
+                "platform": platform_name,
+                "id": vid,
+                "source_url": meta.get("webpage_url") or u,
+                "author": author,
+                "title": raw_title or title_clean,
+                "desc": raw_desc[:2000],
+                "metrics": {
+                    "likes": meta.get("like_count"),
+                    "comments": meta.get("comment_count"),
+                },
+                "download_channel": f"yt-dlp({platform_name})",
+            }
+            write_sidecar_meta(target, item_meta)
+            print(f"✅ {os.path.basename(target)}  [yt-dlp({platform_name})]", file=sys.stderr)
+            ok.append({**item_meta, "path": target})
+        else:
+            tail = (r_dl.stderr or r_dl.stdout).strip().splitlines()
+            failed.append({
+                "input": u,
+                "reason": (tail[-1][:200] if tail else "yt-dlp 下载失败"),
+                "fix": "请检查网络或确认 ffmpeg 已安装（./setup.sh --all）",
+            })
+    return ok, failed
+
+
 # ---------------- 抖音（支持分享文案 / 短链 / 纯链接 / modal_id / 纯 ID / 主页） ----------------
 
 def video_height(path):
+    ffprobe = env_utils.find_bin("ffprobe") or "ffprobe"
     try:
         r = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
              "-show_entries", "stream=height", "-of", "csv=p=0", path],
             capture_output=True, text=True, timeout=30)
         return int((r.stdout or "0").strip() or 0)
@@ -638,12 +726,15 @@ def video_height(path):
 
 
 def compress_video(path, max_height=720, crf=28):
+    ffmpeg = env_utils.find_bin("ffmpeg")
+    if not ffmpeg:
+        return None
     h = video_height(path)
     if not h or h <= max_height:
         return None
     before = os.path.getsize(path)
     tmp = path + ".cmp.mp4"
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", path,
+    cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", path,
            "-vf", f"scale=-2:{max_height}",
            "-c:v", "libx264", "-crf", str(crf), "-preset", "veryfast",
            "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", tmp]
@@ -673,17 +764,19 @@ def extract_douyin_id_quick(target: str) -> str:
     if m:
         return m.group(1)
     if "douyin.com" in target.lower():
-        try:
-            r = subprocess.run(
-                ["curl", "-sIL", "-o", "/dev/null", "-w", "%{url_effective}", "--max-time", "15", "-A", MOBILE_UA, target],
-                capture_output=True, text=True, timeout=25,
-            )
-            eff = (r.stdout or "").strip()
-            m2 = re.search(r"[?&]modal_id=(\d{18,20})", eff) or re.search(r"/(?:share/)?(?:video|note)/(\d{18,20})", eff)
-            if m2:
-                return m2.group(1)
-        except Exception:
-            pass
+        curl_bin = env_utils.find_bin("curl")
+        if curl_bin:
+            try:
+                r = subprocess.run(
+                    [curl_bin, "-sIL", "-o", os.devnull, "-w", "%{url_effective}", "--max-time", "15", "-A", MOBILE_UA, target],
+                    capture_output=True, text=True, timeout=25,
+                )
+                eff = (r.stdout or "").strip()
+                m2 = re.search(r"[?&]modal_id=(\d{18,20})", eff) or re.search(r"/(?:share/)?(?:video|note)/(\d{18,20})", eff)
+                if m2:
+                    return m2.group(1)
+            except Exception:
+                pass
     return ""
 
 
@@ -765,7 +858,8 @@ def download_douyin(urls, out_dir, limit=None, list_only=False, force=False, qua
 
     produced, failed = [], []
     seen_paths = set()
-    for line in (r.stdout or "").splitlines():
+    combined_lines = (r.stdout or "").splitlines() + (r.stderr or "").splitlines()
+    for line in combined_lines:
         m = re.search(r"✅\s+(.+?\.mp4)", line)
         if m:
             p = os.path.join(out_dir, m.group(1))
@@ -783,6 +877,13 @@ def download_douyin(urls, out_dir, limit=None, list_only=False, force=False, qua
         m2 = re.search(r"❌\s*(.+)", line)
         if m2:
             failed.append({"reason": m2.group(1).strip()})
+
+    if r.returncode != 0 and not produced and not failed and not list_only:
+        tail = [ln.strip() for ln in combined_lines if ln.strip()]
+        failed.append({
+            "reason": tail[-1][:240] if tail else f"douyin_fetch.py 异常退出（code={r.returncode}）",
+            "fix": "请先运行 ./setup.sh --check 或 python3 scripts/bootstrap.py --check 检查 Node.js / Playwright / Chrome / ffmpeg 状态",
+        })
 
     # 若单条抖音走浏览器失败且允许付费兜底，尝试 TikHub（$0.001）
     if failed and allow_paid_fallback and not list_only:
@@ -833,25 +934,29 @@ def probe(path):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="统一媒体下载与转写拆解器：抖音 + 小红书")
+    ap = argparse.ArgumentParser(description="统一媒体下载、转写与知识库入库器：抖音 / 小红书 / B站 / YouTube")
     ap.add_argument("targets", nargs="+", help="链接 / 分享文案 / 纯ID / 本地mp4")
     ap.add_argument("--out", help="输出目录（默认按平台分到 ~/Downloads/）")
-    ap.add_argument("--platform", choices=["auto", "douyin", "xiaohongshu"], default="auto")
+    ap.add_argument("--platform", choices=["auto", "douyin", "xiaohongshu", "bilibili", "youtube"], default="auto")
     ap.add_argument("--limit", type=int, help="抖音博主主页最多下几条")
     ap.add_argument("--list-only", action="store_true", help="抖音只列作品链接不下载")
     ap.add_argument("--force", action="store_true", help="已存在也重新下载/重跑后处理")
     ap.add_argument("--no-cookies", action="store_true", help="小红书不读 Chrome 登录态")
     ap.add_argument("--no-paid-fallback", action="store_true", help="严禁 TikHub 付费兜底（纯免费通道）")
     ap.add_argument("--quality", choices=["low", "high"], default="low",
-                    help="抖音画质档：low 720p 省空间（默认）、high 原片画质")
+                    help="画质档：low 720p 省空间（默认）、high 原片画质")
     # 后处理与吸收管线
     ap.add_argument("--transcribe", "-t", action="store_true", help="下载后自动用本地 Whisper 语音转文字")
     ap.add_argument("--frames", "-f", action="store_true", help="下载后自动生成画面拆解故事板")
     ap.add_argument("--grid", choices=["3x3", "4x1"], default="3x3", help="故事板格数（默认 3x3）")
     ap.add_argument("--ingest", action="store_true", help="一键快捷模式：等价 --transcribe --frames")
-    ap.add_argument("--to-vault", action="store_true", help="将转写与元数据自动落盘为 Obsidian Markdown 笔记")
-    ap.add_argument("--vault-dir", default=str(pp.DEFAULT_VAULT_INBOX), help="自定义知识库落盘目录（也可用环境变量 MEDIA_DOWNLOAD_VAULT_DIR）")
+    ap.add_argument("--to-vault", action="store_true", help="将转写与元数据自动落盘为知识库 Markdown 笔记并自动刷新索引")
+    ap.add_argument("--vault-root", default=None, help="知识库根目录（默认自动探测或 ~/Documents/Obsidian Vault，缺失时自动自建）")
+    ap.add_argument("--vault-dir", default=None, help="自定义收件箱目录（也可用环境变量 MEDIA_DOWNLOAD_VAULT_DIR）")
     ap.add_argument("--vault-domain", default="", help="可选主领域标签（如 AI / 内容创作 / 效率工具 等任意文本）")
+    ap.add_argument("--tags", default="", help="可选知识库标签（逗号分隔，如 AI,工作流,Obsidian）")
+    ap.add_argument("--summary", default="", help="可选一句话核心结论（用于知识库索引速查）")
+    ap.add_argument("--no-reindex", action="store_true", help="入库后暂不自动重建索引")
     ap.add_argument("--whisper-model", default=None, help="Whisper 模型路径或简写（large/medium/small）")
     ap.add_argument("--language", default="zh", help="Whisper 语言（默认 zh）")
     ap.add_argument("--json", action="store_true", help="只输出 JSON 汇总")
@@ -862,7 +967,7 @@ def main():
     allow_paid = not args.no_paid_fallback
 
     raw = extract_targets(args.targets)
-    buckets = {"douyin": [], "xiaohongshu": [], "local": [], "unknown": []}
+    buckets = {"douyin": [], "xiaohongshu": [], "bilibili": [], "youtube": [], "local": [], "unknown": []}
     for t in raw:
         p = detect_platform(t) if args.platform == "auto" else (detect_platform(t) if os.path.isfile(t) else args.platform)
         buckets[p if p in buckets else "unknown"].append(t)
@@ -873,6 +978,8 @@ def main():
     result = {
         "douyin": {"ok": [], "failed": []},
         "xiaohongshu": {"ok": [], "failed": []},
+        "bilibili": {"ok": [], "failed": []},
+        "youtube": {"ok": [], "failed": []},
         "local": {"ok": [], "failed": []},
     }
 
@@ -893,6 +1000,12 @@ def main():
         )
         result["xiaohongshu"] = {"ok": ok, "failed": failed, "out": out}
 
+    for gplat in ("bilibili", "youtube"):
+        if buckets[gplat]:
+            out = args.out or DEFAULT_OUT[gplat]
+            ok, failed = download_ytdlp_generic(buckets[gplat], gplat, out, args.force, args.quality)
+            result[gplat] = {"ok": ok, "failed": failed, "out": out}
+
     if buckets["local"]:
         result["local"] = {
             "ok": [{"path": p, "download_channel": "local"} for p in buckets["local"]],
@@ -900,8 +1013,8 @@ def main():
             "out": os.path.dirname(buckets["local"][0]),
         }
 
-    # 统一探测 + 按需执行 Whisper 转写 / 画面抽帧 / 知识库落盘
-    for plat in ("douyin", "xiaohongshu", "local"):
+    # 统一探测 + 按需执行 Whisper 转写 / 画面抽帧 / 知识库落盘与自动建索引
+    for plat in ("douyin", "xiaohongshu", "bilibili", "youtube", "local"):
         for item in result[plat]["ok"]:
             pth = item.get("path")
             if not pth or not os.path.isfile(pth):
@@ -914,12 +1027,16 @@ def main():
                     frames=do_frames,
                     grid=args.grid,
                     to_vault=args.to_vault,
-                    vault_dir=Path(args.vault_dir),
+                    vault_dir=args.vault_dir,
+                    vault_root=args.vault_root,
                     vault_domain=args.vault_domain,
+                    vault_tags=args.tags,
+                    vault_summary=args.summary,
                     whisper_model=args.whisper_model,
                     language=args.language,
                     meta=item,
                     force=args.force,
+                    auto_reindex=not args.no_reindex,
                 )
                 if "transcript" in pp_res:
                     item["transcript"] = pp_res["transcript"]
@@ -930,14 +1047,17 @@ def main():
                 if "analysis_json" in pp_res:
                     item["analysis_json"] = pp_res["analysis_json"]
 
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return
-
     total = sum(len(result[p]["ok"]) for p in result)
     bad = sum(len(result[p]["failed"]) for p in result)
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if total == 0 and bad > 0:
+            sys.exit(1)
+        return
+
     print(f"\n完成：成功 {total} 条，失败 {bad} 条")
-    for plat in ("douyin", "xiaohongshu", "local"):
+    for plat in ("douyin", "xiaohongshu", "bilibili", "youtube", "local"):
         d = result[plat]
         if d["ok"]:
             print(f"  [{plat}] → {d.get('out', '')}")
@@ -955,16 +1075,23 @@ def main():
                     print(f"       🎙 转写：{os.path.basename(tr['txt_path'])}（{tr.get('char_count', 0)} 字 / {tr.get('chars_per_min', 0)} 字/分）")
                 elif tr:
                     print(f"       ⚠ 转写：{tr.get('reason')}")
+                    if tr.get("fix"):
+                        print(f"          → {tr['fix']}")
                 sb = it.get("storyboard") or {}
                 if sb.get("status") == "ok":
                     print(f"       🎞 故事板：{os.path.basename(sb['path'])}")
                 vb = it.get("vault") or {}
                 if vb.get("path"):
                     print(f"       📚 知识库：{vb['path']}（{vb['status']}）")
+                    if vb.get("index"):
+                        cnt = vb["index"].get("counts") or {}
+                        print(f"       🗂 索引已更新（知识卡 {cnt.get('cards', 0)} 张 · 原始资料 {cnt.get('inbox', 0)} 篇）｜快速检索：python3 scripts/kb.py search \"关键词\"")
         for it in d["failed"]:
             print(f"    ❌ {it.get('note_id', '')} {it.get('reason', '')}")
             if it.get("fix"):
                 print(f"       → {it['fix']}")
+    if total == 0 and bad > 0:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
